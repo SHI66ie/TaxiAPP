@@ -9,6 +9,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [surgeZone, setSurgeZone] = useState({ name: 'Central Business District', multiplier: 1.0 });
   const [surgeZones, setSurgeZones] = useState([]);
+  const [activeRide, setActiveRide] = useState(null);
   const [incomingOffer, setIncomingOffer] = useState(null);
   const [countdown, setCountdown] = useState(15);
   const [todayStats, setTodayStats] = useState({ earnings: 8400, trips: 5, rating: 4.9, online: '4h 32m' });
@@ -31,6 +32,21 @@ export default function Home() {
     }
   };
 
+  const fetchActiveRide = async () => {
+    try {
+      const res = await fetch('/api/rides');
+      const json = await res.json();
+      if (json.success) {
+        const current = json.data.find(
+          (r) => r.driverId === driverId && ['MATCHED', 'ARRIVING', 'IN_PROGRESS'].includes(r.status)
+        );
+        setActiveRide(current || null);
+      }
+    } catch (err) {
+      console.error('Error fetching active ride:', err);
+    }
+  };
+
   const fetchSurgeData = async () => {
     try {
       const res = await fetch('/api/surge/zones');
@@ -48,6 +64,7 @@ export default function Home() {
   useEffect(() => {
     fetchDriverData();
     fetchSurgeData();
+    fetchActiveRide();
 
     socket.on('location_changed', (updatedDriver) => {
       if (updatedDriver.id === driverId) {
@@ -231,7 +248,20 @@ export default function Home() {
       {/* Live Map */}
       {driver?.location && (
         <div style={{ marginBottom: '20px' }}>
-          <LiveMap driverLocation={driver.location} surgeZones={surgeZones} />
+          <LiveMap
+            driverLocation={driver.location}
+            surgeZones={surgeZones}
+            rideLocations={
+              (incomingOffer || activeRide)?.pickupCoords && (incomingOffer || activeRide)?.dropoffCoords
+                ? {
+                    pickup: (incomingOffer || activeRide).pickupCoords,
+                    dropoff: (incomingOffer || activeRide).dropoffCoords,
+                    pickupAddress: (incomingOffer || activeRide).pickupLocation,
+                    dropoffAddress: (incomingOffer || activeRide).dropoffLocation
+                  }
+                : null
+            }
+          />
         </div>
       )}
 

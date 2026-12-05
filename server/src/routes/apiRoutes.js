@@ -37,6 +37,7 @@ import {
   getDriverEarnings
 } from '../services/paymentService.js';
 import { registerUser, loginUser } from '../services/authService.js';
+import { computeFastestRoute, getCurrentTrafficProfile } from '../services/routingService.js';
 
 const router = express.Router();
 
@@ -508,6 +509,24 @@ router.get('/notifications', (req, res) => {
     }
   ];
   res.json({ success: true, data: notifications });
+});
+
+// Traffic-Aware Fastest Route Engine (Valhalla → OSRM fallback)
+router.get('/routes/traffic', (req, res) => {
+  res.json({ success: true, data: getCurrentTrafficProfile() });
+});
+
+router.post('/routes/fastest', async (req, res) => {
+  try {
+    const { pickup, dropoff, alternatives, departureTime } = req.body;
+    if (!pickup || !dropoff) {
+      return res.status(400).json({ success: false, error: 'pickup and dropoff coordinates are required' });
+    }
+    const route = await computeFastestRoute({ pickup, dropoff, alternatives, departureTime });
+    res.json({ success: true, data: route });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Referral Code Validation

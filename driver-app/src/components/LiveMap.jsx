@@ -3,25 +3,48 @@ import { MapContainer, TileLayer, Marker, Popup, Circle, Polyline, useMap } from
 import { LocateFixed } from 'lucide-react';
 import L from 'leaflet';
 
-// Road routing via OSRM (free, road-accurate)
-async function fetchOSRMRoute(pickup, dropoff) {
-  const url =
-    `https://router.project-osrm.org/route/v1/driving/` +
-    `${pickup.lng},${pickup.lat};${dropoff.lng},${dropoff.lat}` +
-    `?overview=full&geometries=geojson&steps=false`;
-  try {
-    const res = await fetch(url);
-    const json = await res.json();
-    if (json.code !== 'Ok' || !json.routes?.length) return null;
-    const route = json.routes[0];
-    const coordinates = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-    const distance_km = (route.distance / 1000).toFixed(1);
-    const duration_min = Math.ceil(route.duration / 60);
-    return { coordinates, distance_km, duration_min };
-  } catch (err) {
-    console.error('OSRM route fetch error:', err);
-    return null;
-  }
+// Fastest traffic-aware route from our backend routing engine
+// (Valhalla → OSRM fallbacks, ranked by traffic-adjusted minutes).
+const API_BASE = import.meta.env.VITE_BACKEND_URL || '';
+
+const TRAFFIC_LABEL = {
+  LIGHT: 'Light traffic',
+  MODERATE: 'Moderate traffic',
+  HEAVY: 'Heavy traffic',
+  SEVERE: 'Severe traffic'
+};
+
+async function fetchFastestRoute(pickup, dropoff) {
+  const res = await fetch(`${API_BASE}/api/routes/fastest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pickup, dropoff, alternatives: 3 })
+  });
+  if (!res.ok) throw new Error(`Routing API HTTP ${res.status}`);
+  const json = await res.json();
+  if (!json.success || !json.data) throw new Error(json.error || 'No route returned');
+  return json.data;
+}
+
+function straightLineRoute(pickup, dropoff) {
+  const km =
+    Math.hypot((dropoff.lat - pickup.lat) * 111, (dropoff.lng - pickup.lng) * 111 * Math.cos((pickup.lat * Math.PI) / 180));
+  return {
+    approximate: true,
+    traffic: null,
+    primary: {
+      coordinates: [
+        [pickup.lat, pickup.lng],
+        [dropoff.lat, dropoff.lng]
+      ],
+      distanceKm: Math.round(km * 10) / 10,
+      durationMin: null,
+      trafficLevel: null,
+      trafficColor: '#94A3B8',
+      segments: []
+    },
+    alternatives: []
+  };
 }
 
 // Custom Driver Car DivIcon
@@ -132,9 +155,10 @@ const FitRouteBounds = ({ coordinates }) => {
 };
 
 const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
-  const [routeCoords, setRouteCoords] = useState(null);
-  const [routeInfo, setRouteInfo] = useState(null);
+  const [route, setRoute] = useState(null);
+  const [routeStatus, setRouteStatus] = useState('idle');
   const [flyTarget, setFlyTarget] = useState(null);
+  const routeCoords = route?.primary?.coordinates?.length ? route.primary.coordinates : null;
   const [isLocating, setIsLocating] = useState(false);
   const center = driverLocation ? [driverLocation.lat, driverLocation.lng] : [9.0765, 7.3986];
 
@@ -160,24 +184,32 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
     );
   };
 
-  // Fetch road route if rideLocations provided
+  // Fetch the fastest traffic-aware road route when a ride is active
   useEffect(() => {
-    if (rideLocations?.pickup && rideLocations?.dropoff) {
-      fetchOSRMRoute(rideLocations.pickup, rideLocations.dropoff).then((res) => {
-        if (res) {
-          setRouteCoords(res.coordinates);
-          setRouteInfo({ distance_km: res.distance_km, duration_min: res.duration_min });
-        } else {
-          setRouteCoords([
-            [rideLocations.pickup.lat, rideLocations.pickup.lng],
-            [rideLocations.dropoff.lat, rideLocations.dropoff.lng]
-          ]);
-        }
-      });
-    } else {
-      setRouteCoords(null);
-      setRouteInfo(null);
+    if (!rideLocations?.pickup || !rideLocations?.dropoff) {
+      setRoute(null);
+      setRouteStatus('idle');
+      return undefined;
     }
+
+    let cancelled = false;
+    setRouteStatus('loading');
+    fetchFastestRoute(rideLocations.pickup, rideLocations.dropoff)
+      .then((data) => {
+        if (cancelled) return;
+        setRoute(data);
+        setRouteStatus('ready');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.warn('Fastest route unavailable, using straight-line estimate:', err.message);
+        setRoute(straightLineRoute(rideLocations.pickup, rideLocations.dropoff));
+        setRouteStatus('fallback');
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [rideLocations]);
 
   return (
@@ -251,13 +283,48 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
                 </Popup>
               </Marker>
             )}
-            {routeCoords && (
-              <Polyline 
-                positions={routeCoords}
-                color="#FFD428"
-                weight={5}
-                opacity={0.9}
-              />
+            {route?.primary && (
+              <>
+                {/* Slower alternatives drawn first so the winner stays on top */}
+                {route.alternatives?.map((alt, idx) => (
+                  <Polyline
+                    key={`alt-${idx}`}
+                    positions={alt.coordinates}
+                    color="#94A3B8"
+                    weight={3}
+                    opacity={0.4}
+                    dashArray="2 8"
+                  />
+                ))}
+
+                {/* Dark casing under the traffic-coloured winner */}
+                <Polyline
+                  positions={route.primary.coordinates}
+                  color="#0E131F"
+                  weight={9}
+                  opacity={0.55}
+                />
+
+                {route.primary.segments?.length > 0 ? (
+                  route.primary.segments.map((seg, idx) => (
+                    <Polyline
+                      key={`seg-${idx}`}
+                      positions={seg.coordinates}
+                      color={seg.color}
+                      weight={5}
+                      opacity={0.95}
+                    />
+                  ))
+                ) : (
+                  <Polyline
+                    positions={route.primary.coordinates}
+                    color={route.approximate ? '#94A3B8' : '#FFD428'}
+                    weight={5}
+                    opacity={0.9}
+                    dashArray={route.approximate ? '6 8' : null}
+                  />
+                )}
+              </>
             )}
           </>
         )}
@@ -290,7 +357,27 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
       </button>
 
       {/* Route Info Badge for Driver */}
-      {routeInfo && (
+      {routeStatus === 'loading' && (
+        <div style={{
+          position: 'absolute',
+          top: '12px',
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 1000,
+          background: 'rgba(14, 19, 31, 0.92)',
+          border: '1px solid rgba(255, 212, 40, 0.4)',
+          borderRadius: '20px',
+          padding: '6px 16px',
+          fontSize: '12px',
+          fontWeight: '700',
+          color: '#FFD428',
+          whiteSpace: 'nowrap'
+        }}>
+          🧭 Finding fastest route…
+        </div>
+      )}
+
+      {route?.primary && (
         <div style={{
           position: 'absolute',
           top: '12px',
@@ -311,9 +398,27 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
           boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
           whiteSpace: 'nowrap'
         }}>
-          <span>🛣️ <span style={{ color: '#FFD428' }}>{routeInfo.distance_km} km</span></span>
+          <span>🛣️ <span style={{ color: '#FFD428' }}>{route.primary.distanceKm} km</span></span>
+          {route.primary.durationMin != null && (
+            <>
+              <span style={{ width: '1px', height: '12px', background: 'rgba(255,255,255,0.2)' }} />
+              <span>⏱ <span style={{ color: '#10B981' }}>~{route.primary.durationMin} min</span></span>
+            </>
+          )}
           <span style={{ width: '1px', height: '12px', background: 'rgba(255,255,255,0.2)' }} />
-          <span>⏱ <span style={{ color: '#10B981' }}>~{routeInfo.duration_min} min</span></span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span
+              style={{
+                width: '8px',
+                height: '8px',
+                borderRadius: '50%',
+                background: route.approximate ? '#94A3B8' : route.primary.trafficColor || '#F59E0B'
+              }}
+            />
+            {route.approximate
+              ? 'Approx. route'
+              : TRAFFIC_LABEL[route.primary.trafficLevel] || 'Live traffic'}
+          </span>
         </div>
       )}
     </div>
