@@ -5,10 +5,12 @@ import { computeCarpoolSplit, calculateRouteOverlap } from '../services/carpoolS
 import {
   getDrivers,
   getRides,
+  sweepExpiredOffers,
   getKycDocs,
   findNearbyDrivers,
   bookRide,
   updateRideStatus,
+  declineRide,
   approveDriverKyc,
   submitKyc
 } from '../services/dispatchService.js';
@@ -37,9 +39,38 @@ import {
   getDriverEarnings
 } from '../services/paymentService.js';
 import { registerUser, loginUser } from '../services/authService.js';
-import { computeFastestRoute, getCurrentTrafficProfile } from '../services/routingService.js';
+import {
+  computeFastestRoute,
+  getCurrentTrafficProfile,
+  rememberRideRoute,
+  getRideRoute,
+  forgetRideRoute
+} from '../services/routingService.js';
 
 const router = express.Router();
+
+// Expire unanswered offers and tell every rider/admin client, whichever code
+// path noticed first (timer sweep, ride list read, driver list read).
+export function sweepAndBroadcast(io) {
+  const expired = sweepExpiredOffers();
+  expired.forEach((ride) => {
+    forgetRideRoute(ride.id);
+    if (io) {
+      io.emit('ride_status_updated', ride);
+      io.emit('ride_offer_expired', { rideId: ride.id, driverId: ride.driverId });
+    }
+  });
+  return expired;
+}
+
+// Warm the per-ride route cache as soon as a booking exists so the driver map,
+// customer map and offer card all read one route without waiting on a provider.
+function prefetchRideRoute(ride) {
+  if (!ride?.id || !ride.pickupCoords || !ride.dropoffCoords) return;
+  computeFastestRoute({ pickup: ride.pickupCoords, dropoff: ride.dropoffCoords, alternatives: 3 })
+    .then((route) => rememberRideRoute(ride.id, route))
+    .catch(() => {});
+}
 
 // In-App Chat Messaging Store (in-memory) — must be outside any route handler
 let chatMessages = [
@@ -68,14 +99,45 @@ router.post('/auth/login', (req, res) => {
 });
 
 // Fare Estimation
-router.post('/fare/estimate', (req, res) => {
+router.post('/fare/estimate', async (req, res) => {
   try {
     const { pickupCoords, dropoffCoords, vehicleType, isAirport, customSurge } = req.body;
     if (!pickupCoords || !dropoffCoords) {
       return res.status(400).json({ error: 'pickupCoords and dropoffCoords are required' });
     }
-    const estimation = calculateFare({ pickupCoords, dropoffCoords, vehicleType, isAirport, customSurge });
-    res.json({ success: true, data: estimation });
+
+    // Price the real road trip when the routing engine answers, and fall back
+    // to haversine if it is unreachable.
+    let routed = null;
+    try {
+      const route = await computeFastestRoute({ pickup: pickupCoords, dropoff: dropoffCoords, alternatives: 1 });
+      if (route && !route.approximate) routed = route.primary;
+    } catch (err) {
+      console.warn('[fare] routing unavailable, using haversine:', err.message);
+    }
+
+    const estimation = calculateFare({
+      pickupCoords,
+      dropoffCoords,
+      vehicleType,
+      isAirport,
+      customSurge,
+      routeDistanceKm: routed?.distanceKm,
+      routeDurationMin: routed?.durationMin
+    });
+    res.json({
+      success: true,
+      data: {
+        ...estimation,
+        routing: routed
+          ? {
+              provider: routed.provider,
+              trafficLevel: routed.trafficLevel,
+              trafficColor: routed.trafficColor
+            }
+          : null
+      }
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -264,6 +326,12 @@ router.post('/rides/book', (req, res) => {
     const rideData = req.body;
     const booking = bookRide(rideData);
     
+    if (booking.status === 'CARPOOL_MATCHED') {
+      booking.rides.forEach(prefetchRideRoute);
+    } else if (booking.status === 'MATCHED') {
+      prefetchRideRoute(booking.ride);
+    }
+
     if (req.io) {
       if (booking.status === 'CARPOOL_MATCHED') {
         req.io.emit('carpool_match_found', booking);
@@ -282,6 +350,8 @@ router.post('/rides/book', (req, res) => {
 
 // Get All Rides (for Admin / Driver)
 router.get('/rides', (req, res) => {
+  // Expire unanswered offers on read so no client sees a ghost MATCHED ride.
+  sweepAndBroadcast(req.io);
   res.json({ success: true, data: getRides() });
 });
 
@@ -289,9 +359,11 @@ router.get('/rides', (req, res) => {
 router.patch('/rides/:id/status', (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
-    const updated = updateRideStatus(id, status);
-    
+    const { status, driverId } = req.body;
+    const updated = updateRideStatus(id, status, driverId);
+
+    if (['COMPLETED', 'CANCELLED'].includes(status)) forgetRideRoute(id);
+
     if (req.io) {
       req.io.emit('ride_status_updated', updated);
     }
@@ -299,6 +371,24 @@ router.patch('/rides/:id/status', (req, res) => {
     res.json({ success: true, data: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Driver declines an offer (or it expires) — release ride + driver
+router.post('/rides/:id/decline', (req, res) => {
+  try {
+    const { id } = req.params;
+    const { driverId } = req.body;
+    const updated = declineRide(id, driverId);
+    forgetRideRoute(id);
+
+    if (req.io) {
+      req.io.emit('ride_status_updated', updated);
+    }
+
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
   }
 });
 
@@ -328,6 +418,8 @@ router.post('/rides/:id/verify-qr', (req, res) => {
 
 // Get All Drivers
 router.get('/drivers', (req, res) => {
+  // Released drivers must show as AVAILABLE again once their offer lapsed.
+  sweepAndBroadcast(req.io);
   res.json({ success: true, data: getDrivers() });
 });
 
@@ -518,15 +610,25 @@ router.get('/routes/traffic', (req, res) => {
 
 router.post('/routes/fastest', async (req, res) => {
   try {
-    const { pickup, dropoff, alternatives, departureTime } = req.body;
+    const { pickup, dropoff, alternatives, departureTime, rideId } = req.body;
     if (!pickup || !dropoff) {
       return res.status(400).json({ success: false, error: 'pickup and dropoff coordinates are required' });
     }
     const route = await computeFastestRoute({ pickup, dropoff, alternatives, departureTime });
+    if (rideId) rememberRideRoute(rideId, route);
     res.json({ success: true, data: route });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// Cached route for a specific ride (404 tells the client to compute it)
+router.get('/routes/rides/:rideId', (req, res) => {
+  const route = getRideRoute(req.params.rideId);
+  if (!route) {
+    return res.status(404).json({ success: false, error: 'No cached route for this ride' });
+  }
+  res.json({ success: true, data: { ...route, cached: true } });
 });
 
 // Referral Code Validation

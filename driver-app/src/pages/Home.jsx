@@ -1,7 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Play, Square, Star, MapPin, Zap, Bell, Navigation, CheckCircle2, X, TrendingUp, Clock, DollarSign, Car, MessageSquare, Shield } from 'lucide-react';
 import { socket } from '../App';
 import LiveMap from '../components/LiveMap';
+
+const API_BASE = import.meta.env.VITE_BACKEND_URL || '';
+
+const TRAFFIC_LABEL = {
+  LIGHT: 'Light traffic',
+  MODERATE: 'Moderate traffic',
+  HEAVY: 'Heavy traffic',
+  SEVERE: 'Severe traffic'
+};
 
 export default function Home() {
   const [driver, setDriver] = useState(null);
@@ -11,6 +20,7 @@ export default function Home() {
   const [surgeZones, setSurgeZones] = useState([]);
   const [activeRide, setActiveRide] = useState(null);
   const [incomingOffer, setIncomingOffer] = useState(null);
+  const [offerRoute, setOfferRoute] = useState(null);
   const [countdown, setCountdown] = useState(15);
   const [todayStats, setTodayStats] = useState({ earnings: 8400, trips: 5, rating: 4.9, online: '4h 32m' });
 
@@ -32,18 +42,41 @@ export default function Home() {
     }
   };
 
+  const ACTIVE_RIDE_STATUSES = ['MATCHED', 'ARRIVING', 'IN_PROGRESS'];
+
   const fetchActiveRide = async () => {
     try {
       const res = await fetch('/api/rides');
       const json = await res.json();
       if (json.success) {
-        const current = json.data.find(
-          (r) => r.driverId === driverId && ['MATCHED', 'ARRIVING', 'IN_PROGRESS'].includes(r.status)
-        );
-        setActiveRide(current || null);
+        // Prefer a ride assigned to this driver; fall back to an unassigned
+        // dispatched ride so the accepted offer keeps its route on the map.
+        const current =
+          json.data.find((r) => r.driverId === driverId && ACTIVE_RIDE_STATUSES.includes(r.status)) ||
+          json.data.find((r) => !r.driverId && ACTIVE_RIDE_STATUSES.includes(r.status)) ||
+          null;
+        setActiveRide(current);
+        return current;
       }
     } catch (err) {
       console.error('Error fetching active ride:', err);
+    }
+    return null;
+  };
+
+  // Release an offer that was declined or timed out so it does not linger as a
+  // MATCHED ghost ride and the driver returns to the available pool.
+  const dismissOffer = async (offer) => {
+    if (!offer?.id) return;
+    try {
+      await fetch(`${API_BASE}/api/rides/${offer.id}/decline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ driverId })
+      });
+      fetchActiveRide();
+    } catch (err) {
+      console.error('Error releasing declined offer:', err);
     }
   };
 
@@ -83,19 +116,60 @@ export default function Home() {
       }
     });
 
+    socket.on('ride_status_updated', () => {
+      fetchActiveRide();
+    });
+
     return () => {
       socket.off('location_changed');
       socket.off('surge_updated');
       socket.off('new_ride_dispatched');
+      socket.off('ride_status_updated');
     };
   }, [status]);
 
+  // Route preview for the offer card (distance, ETA, traffic)
+  useEffect(() => {
+    if (!incomingOffer?.pickupCoords || !incomingOffer?.dropoffCoords) {
+      setOfferRoute(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    fetch(`${API_BASE}/api/routes/fastest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pickup: incomingOffer.pickupCoords,
+        dropoff: incomingOffer.dropoffCoords,
+        alternatives: 1,
+        rideId: incomingOffer.id
+      }),
+      signal: controller.signal
+    })
+      .then((res) => res.json())
+      .then((json) => { if (json.success) setOfferRoute(json.data); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [incomingOffer?.id]);
+
   useEffect(() => {
     if (!incomingOffer) return;
-    if (countdown <= 0) { setIncomingOffer(null); return; }
+    if (countdown <= 0) {
+      const expired = incomingOffer;
+      setIncomingOffer(null);
+      dismissOffer(expired);
+      return;
+    }
     const timer = setInterval(() => setCountdown(prev => prev - 1), 1000);
     return () => clearInterval(timer);
   }, [incomingOffer, countdown]);
+
+  // Keep the accepted ride (and therefore its traffic route) in sync while on a trip
+  useEffect(() => {
+    if (status !== 'BUSY') return undefined;
+    const interval = setInterval(fetchActiveRide, 5000);
+    return () => clearInterval(interval);
+  }, [status]);
 
   useEffect(() => {
     if (status !== 'AVAILABLE') return;
@@ -142,21 +216,44 @@ export default function Home() {
     }
   };
 
+  const handleDeclineOffer = () => {
+    const declined = incomingOffer;
+    setIncomingOffer(null);
+    dismissOffer(declined);
+  };
+
   const handleAcceptOffer = async () => {
     if (!incomingOffer) return;
+    const accepted = incomingOffer;
     try {
-      await fetch(`/api/rides/${incomingOffer.id}/status`, {
+      await fetch(`/api/rides/${accepted.id}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'IN_PROGRESS', driverId })
       });
+      // Promote the offer to the active ride before clearing it so the map
+      // keeps rendering its traffic route instead of falling back to idle.
+      setActiveRide({ ...accepted, driverId, status: 'IN_PROGRESS' });
       setIncomingOffer(null);
       setStatus('BUSY');
-      setTodayStats(prev => ({ ...prev, trips: prev.trips + 1, earnings: prev.earnings + (incomingOffer.fare || 2500) }));
+      setTodayStats(prev => ({ ...prev, trips: prev.trips + 1, earnings: prev.earnings + (accepted.fare || 2500) }));
+      fetchActiveRide();
     } catch (err) {
       console.error('Error accepting ride offer:', err);
     }
   };
+
+  // Stable reference so LiveMap does not refetch the route on every render
+  const rideLocations = useMemo(() => {
+    const ride = incomingOffer || activeRide;
+    if (!ride?.pickupCoords || !ride?.dropoffCoords) return null;
+    return {
+      pickup: ride.pickupCoords,
+      dropoff: ride.dropoffCoords,
+      pickupAddress: ride.pickupLocation,
+      dropoffAddress: ride.dropoffLocation
+    };
+  }, [incomingOffer, activeRide]);
 
   const statusColor = status === 'AVAILABLE' ? '#10B981' : status === 'BUSY' ? '#F59E0B' : '#6B7280';
   const statusLabel = status === 'AVAILABLE' ? 'Online' : status === 'BUSY' ? 'On Trip' : 'Offline';
@@ -251,16 +348,9 @@ export default function Home() {
           <LiveMap
             driverLocation={driver.location}
             surgeZones={surgeZones}
-            rideLocations={
-              (incomingOffer || activeRide)?.pickupCoords && (incomingOffer || activeRide)?.dropoffCoords
-                ? {
-                    pickup: (incomingOffer || activeRide).pickupCoords,
-                    dropoff: (incomingOffer || activeRide).dropoffCoords,
-                    pickupAddress: (incomingOffer || activeRide).pickupLocation,
-                    dropoffAddress: (incomingOffer || activeRide).dropoffLocation
-                  }
-                : null
-            }
+            rideLocations={rideLocations}
+            rideId={(incomingOffer || activeRide)?.id || null}
+            rideStatus={(incomingOffer || activeRide)?.status || null}
           />
         </div>
       )}
@@ -368,6 +458,23 @@ export default function Home() {
               ₦{incomingOffer.fare?.toLocaleString()}
             </h2>
 
+            {offerRoute?.primary && (
+              <div style={{
+                display: 'flex', justifyContent: 'center', gap: '14px', flexWrap: 'wrap',
+                fontSize: '12px', fontWeight: '700', color: 'var(--text-secondary)', marginBottom: '14px'
+              }}>
+                <span>🛣️ {offerRoute.primary.distanceKm} km</span>
+                {offerRoute.primary.durationMin != null && <span>⏱ ~{offerRoute.primary.durationMin} min</span>}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <span style={{
+                    width: '8px', height: '8px', borderRadius: '50%',
+                    background: offerRoute.approximate ? '#94A3B8' : offerRoute.primary.trafficColor || '#F59E0B'
+                  }} />
+                  {offerRoute.approximate ? 'Approx. route' : TRAFFIC_LABEL[offerRoute.primary.trafficLevel] || 'Live traffic'}
+                </span>
+              </div>
+            )}
+
             <div style={{
               textAlign: 'left', background: 'rgba(255, 255, 255, 0.03)',
               padding: '14px', borderRadius: '14px', marginBottom: '20px',
@@ -395,7 +502,7 @@ export default function Home() {
 
             <div style={{ display: 'flex', gap: '10px' }}>
               <button
-                onClick={() => setIncomingOffer(null)}
+                onClick={handleDeclineOffer}
                 style={{ flex: 1, padding: '13px', borderRadius: '14px', background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.1)', color: '#FFFFFF', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
               >
                 Decline

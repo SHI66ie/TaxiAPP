@@ -6,7 +6,7 @@ import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
-import apiRouter from './routes/apiRoutes.js';
+import apiRouter, { sweepAndBroadcast } from './routes/apiRoutes.js';
 
 const app = express();
 const server = http.createServer(app);
@@ -54,6 +54,18 @@ io.on('connection', (socket) => {
     console.log(`[Socket] Client disconnected: ${socket.id}`);
   });
 });
+
+// An unanswered offer must not leave the rider waiting on a driver who never
+// accepted. Sweep expired offers even when no driver app is open to decline
+// them, cancel the ride, and push the outcome to the rider.
+const OFFER_SWEEP_MS = 5000;
+setInterval(() => {
+  try {
+    sweepAndBroadcast(io);
+  } catch (err) {
+    console.error('[Dispatch] Offer sweep failed:', err.message);
+  }
+}, OFFER_SWEEP_MS);
 
 server.listen(PORT, () => {
   console.log(`🚀 Abuja Taxi Server running on http://localhost:${PORT}`);

@@ -321,6 +321,33 @@ function remember(key, value) {
   routeCache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
+// Routes pinned to a ride id so every screen (driver, customer, offer card)
+// reads the same geometry instead of re-querying the provider.
+const rideRouteCache = new Map();
+const RIDE_ROUTE_TTL_MS = 10 * 60 * 1000;
+
+export function rememberRideRoute(rideId, route) {
+  if (!rideId || !route) return;
+  if (rideRouteCache.size >= CACHE_MAX_ENTRIES) {
+    rideRouteCache.delete(rideRouteCache.keys().next().value);
+  }
+  rideRouteCache.set(rideId, { route, expiresAt: Date.now() + RIDE_ROUTE_TTL_MS });
+}
+
+export function getRideRoute(rideId) {
+  const entry = rideRouteCache.get(rideId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    rideRouteCache.delete(rideId);
+    return null;
+  }
+  return entry.route;
+}
+
+export function forgetRideRoute(rideId) {
+  rideRouteCache.delete(rideId);
+}
+
 export function getCurrentTrafficProfile() {
   const profile = getTrafficProfile();
   return {

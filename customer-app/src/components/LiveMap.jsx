@@ -4,27 +4,49 @@ import { LocateFixed } from 'lucide-react';
 import L from 'leaflet';
 import { socket } from '../App';
 
-// ── Road routing via OSRM (free, no API key required) ──────────────────────
-// Returns { coordinates: [[lat,lng],...], distance_km, duration_min } or null
-async function fetchOSRMRoute(pickup, dropoff) {
-  const url =
-    `https://router.project-osrm.org/route/v1/driving/` +
-    `${pickup.lng},${pickup.lat};${dropoff.lng},${dropoff.lat}` +
-    `?overview=full&geometries=geojson&steps=false`;
-  try {
-    const res = await fetch(url);
-    const json = await res.json();
-    if (json.code !== 'Ok' || !json.routes?.length) return null;
-    const route = json.routes[0];
-    // GeoJSON coords are [lng, lat]; Leaflet needs [lat, lng]
-    const coordinates = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-    const distance_km = (route.distance / 1000).toFixed(1);
-    const duration_min = Math.ceil(route.duration / 60);
-    return { coordinates, distance_km, duration_min };
-  } catch (err) {
-    console.error('OSRM routing error:', err);
-    return null;
-  }
+// ── Shared traffic-aware routing engine ────────────────────────────────────
+// Same backend endpoint the driver app uses, so the customer and driver see
+// the same road geometry, traffic colours and ETA.
+const API_BASE = import.meta.env.VITE_BACKEND_URL || '';
+
+const TRAFFIC_LABEL = {
+  LIGHT: 'Light traffic',
+  MODERATE: 'Moderate traffic',
+  HEAVY: 'Heavy traffic',
+  SEVERE: 'Severe traffic'
+};
+
+async function fetchFastestRoute(pickup, dropoff, signal) {
+  const res = await fetch(`${API_BASE}/api/routes/fastest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pickup, dropoff, alternatives: 3 }),
+    signal
+  });
+  if (!res.ok) throw new Error(`Routing API HTTP ${res.status}`);
+  const json = await res.json();
+  if (!json.success || !json.data) throw new Error(json.error || 'No route returned');
+  return json.data;
+}
+
+function straightLineRoute(pickup, dropoff) {
+  const km =
+    Math.hypot((dropoff.lat - pickup.lat) * 111, (dropoff.lng - pickup.lng) * 111 * Math.cos((pickup.lat * Math.PI) / 180));
+  return {
+    approximate: true,
+    primary: {
+      coordinates: [
+        [pickup.lat, pickup.lng],
+        [dropoff.lat, dropoff.lng]
+      ],
+      distanceKm: Math.round(km * 10) / 10,
+      durationMin: null,
+      trafficLevel: null,
+      trafficColor: '#94A3B8',
+      segments: []
+    },
+    alternatives: []
+  };
 }
 
 // Custom Aber Taxi Car Marker (DivIcon with Yellow Taxi badge)
@@ -172,10 +194,10 @@ const LiveMap = ({ pickupCoords, dropoffCoords, isBooking }) => {
     );
   };
 
-  // Road-following route state (fetched from OSRM)
-  const [routeCoords, setRouteCoords] = useState(null);
-  const [routeInfo, setRouteInfo] = useState(null); // { distance_km, duration_min }
-  const [routeLoading, setRouteLoading] = useState(false);
+  // Traffic-aware road route state
+  const [route, setRoute] = useState(null);
+  const [routeStatus, setRouteStatus] = useState('idle');
+  const routeCoords = route?.primary?.coordinates?.length ? route.primary.coordinates : null;
 
   useEffect(() => {
     if (pickupCoords?.lat && pickupCoords?.lng) {
@@ -183,30 +205,37 @@ const LiveMap = ({ pickupCoords, dropoffCoords, isBooking }) => {
     }
   }, [pickupCoords]);
 
-  // Fetch real road route whenever pickup or dropoff changes
+  // Fetch the fastest traffic-aware road route whenever pickup or dropoff changes
   useEffect(() => {
-    if (pickupCoords?.lat && pickupCoords?.lng && dropoffCoords?.lat && dropoffCoords?.lng) {
-      setRouteLoading(true);
-      setRouteCoords(null);
-      setRouteInfo(null);
-      fetchOSRMRoute(pickupCoords, dropoffCoords).then((result) => {
-        if (result) {
-          setRouteCoords(result.coordinates);
-          setRouteInfo({ distance_km: result.distance_km, duration_min: result.duration_min });
-        } else {
-          // Fallback: straight line if OSRM fails (e.g. offline)
-          setRouteCoords([
-            [pickupCoords.lat, pickupCoords.lng],
-            [dropoffCoords.lat, dropoffCoords.lng]
-          ]);
-        }
-        setRouteLoading(false);
-      });
-    } else {
-      setRouteCoords(null);
-      setRouteInfo(null);
+    if (!pickupCoords?.lat || !pickupCoords?.lng || !dropoffCoords?.lat || !dropoffCoords?.lng) {
+      setRoute(null);
+      setRouteStatus('idle');
+      return undefined;
     }
-  }, [pickupCoords, dropoffCoords]);
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setRoute(null);
+    setRouteStatus('loading');
+
+    fetchFastestRoute(pickupCoords, dropoffCoords, controller.signal)
+      .then((data) => {
+        if (cancelled) return;
+        setRoute(data);
+        setRouteStatus('ready');
+      })
+      .catch((err) => {
+        if (cancelled || err.name === 'AbortError') return;
+        console.warn('Traffic route unavailable, using straight-line estimate:', err.message);
+        setRoute(straightLineRoute(pickupCoords, dropoffCoords));
+        setRouteStatus('fallback');
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [pickupCoords?.lat, pickupCoords?.lng, dropoffCoords?.lat, dropoffCoords?.lng]);
 
   useEffect(() => {
     // Fetch initial online drivers
@@ -288,14 +317,36 @@ const LiveMap = ({ pickupCoords, dropoffCoords, isBooking }) => {
           </Marker>
         )}
 
-        {/* Road-following Route Polyline (OSRM) */}
-        {routeCoords && (
-          <Polyline 
-            positions={routeCoords}
-            color="#FFD428"
-            weight={5}
-            opacity={0.92}
-          />
+        {/* Traffic-aware route: alternatives, casing, coloured segments */}
+        {route?.primary && (
+          <>
+            {route.alternatives?.map((alt, idx) => (
+              <Polyline
+                key={`alt-${idx}`}
+                positions={alt.coordinates}
+                color="#94A3B8"
+                weight={3}
+                opacity={0.4}
+                dashArray="2 8"
+              />
+            ))}
+
+            <Polyline positions={route.primary.coordinates} color="#0E131F" weight={9} opacity={0.55} />
+
+            {route.primary.segments?.length > 0 ? (
+              route.primary.segments.map((seg, idx) => (
+                <Polyline key={`seg-${idx}`} positions={seg.coordinates} color={seg.color} weight={5} opacity={0.95} />
+              ))
+            ) : (
+              <Polyline
+                positions={route.primary.coordinates}
+                color={route.approximate ? '#94A3B8' : '#FFD428'}
+                weight={5}
+                opacity={0.9}
+                dashArray={route.approximate ? '6 8' : null}
+              />
+            )}
+          </>
         )}
 
         {/* Active Taxi Drivers */}
@@ -340,11 +391,11 @@ const LiveMap = ({ pickupCoords, dropoffCoords, isBooking }) => {
         <LocateFixed size={20} className={isLocating ? 'spin' : ''} />
       </button>
 
-      {/* Route Info Chip — distance & ETA */}
-      {routeInfo && (
+      {/* Route Info Chip — distance, ETA & traffic */}
+      {route?.primary && (
         <div style={{
           position: 'absolute',
-          top: '16px',
+          top: '68px',
           left: '50%',
           transform: 'translateX(-50%)',
           zIndex: 1000,
@@ -363,17 +414,31 @@ const LiveMap = ({ pickupCoords, dropoffCoords, isBooking }) => {
           pointerEvents: 'none',
           whiteSpace: 'nowrap'
         }}>
-          <span>🛣️ <span style={{ color: '#FFD428' }}>{routeInfo.distance_km} km</span></span>
+          <span>🛣️ <span style={{ color: '#FFD428' }}>{route.primary.distanceKm} km</span></span>
+          {route.primary.durationMin != null && (
+            <>
+              <span style={{ width: '1px', height: '14px', background: 'rgba(255,255,255,0.2)', display: 'inline-block' }} />
+              <span>⏱ <span style={{ color: '#10B981' }}>~{route.primary.durationMin} min</span></span>
+            </>
+          )}
           <span style={{ width: '1px', height: '14px', background: 'rgba(255,255,255,0.2)', display: 'inline-block' }} />
-          <span>⏱ <span style={{ color: '#10B981' }}>~{routeInfo.duration_min} min</span></span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              background: route.approximate ? '#94A3B8' : route.primary.trafficColor || '#F59E0B'
+            }} />
+            {route.approximate ? 'Approx. route' : TRAFFIC_LABEL[route.primary.trafficLevel] || 'Live traffic'}
+          </span>
         </div>
       )}
 
       {/* Routing calculation spinner */}
-      {routeLoading && (
+      {routeStatus === 'loading' && (
         <div style={{
           position: 'absolute',
-          top: '16px',
+          top: '68px',
           left: '50%',
           transform: 'translateX(-50%)',
           zIndex: 1000,

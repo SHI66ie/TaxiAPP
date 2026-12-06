@@ -6,6 +6,7 @@ import LiveMap from '../components/LiveMap';
 export default function Rides() {
   const [rides, setRides] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [driverLocation, setDriverLocation] = useState(null);
   const driverId = 'drv_101';
 
   const fetchRides = async () => {
@@ -27,6 +28,14 @@ export default function Rides() {
 
   useEffect(() => {
     fetchRides();
+
+    fetch('/api/drivers')
+      .then((res) => res.json())
+      .then((json) => {
+        const driver = json.success ? json.data.find((d) => d.id === driverId) : null;
+        if (driver?.location) setDriverLocation(driver.location);
+      })
+      .catch(() => {});
 
     socket.on('new_ride_dispatched', () => fetchRides());
     socket.on('ride_status_updated', () => fetchRides());
@@ -107,7 +116,10 @@ export default function Rides() {
             <div key={ride.id}>
               {/* Map for active ride */}
               {ride.pickupCoords && ride.dropoffCoords && (
-                <LiveMap 
+                <LiveMap
+                  driverLocation={driverLocation}
+                  rideId={ride.id}
+                  rideStatus={ride.status}
                   rideLocations={{
                     pickup: ride.pickupCoords,
                     pickupAddress: ride.pickupLocation,

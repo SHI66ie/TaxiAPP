@@ -20,9 +20,78 @@ export function getKycDocs() {
   return kycDocs;
 }
 
+// How long a dispatched offer holds its driver. Matches the driver app's offer
+// window with headroom; a reservation that outlives it is treated as expired.
+const OFFER_RESERVATION_MS = 45 * 1000;
+
+// Nobody answered the offer in time: cancel the ride so the rider is told,
+// and hand the driver back to the pool. The rider must never be left waiting
+// on a driver who never accepted.
+function expireOffer(ride) {
+  ride.status = 'CANCELLED';
+  ride.cancelledReason = 'OFFER_EXPIRED';
+  const driver = drivers.find(d => d.id === ride.driverId);
+  releaseDriverReservation(driver, ride.id);
+  return ride;
+}
+
+function isOfferExpired(ride, now = Date.now()) {
+  return !!ride.reservedUntil && now > new Date(ride.reservedUntil).getTime();
+}
+
+// A driver stays AVAILABLE while an offer is open, so they need an explicit
+// reservation to avoid being offered a second ride before they answer this one.
+// The reservation rides on the dispatched ride, and lapses with it.
+function activeReservation(driver) {
+  if (!driver.reservedRideId) return null;
+  const ride = rides.find(r => r.id === driver.reservedRideId);
+  if (!ride || !['MATCHED', 'ARRIVING'].includes(ride.status)) {
+    driver.reservedRideId = null;
+    return null;
+  }
+  if (isOfferExpired(ride)) {
+    expireOffer(ride);
+    return null;
+  }
+  return ride;
+}
+
+// Server-side sweep for offers that timed out while no driver app was open to
+// decline them. Safe to call as often as needed; returns rides that expired.
+export function sweepExpiredOffers(now = Date.now()) {
+  const expired = [];
+  for (const ride of rides) {
+    if (ride.status !== 'MATCHED' || !isOfferExpired(ride, now)) continue;
+    expired.push(expireOffer(ride));
+  }
+  return expired;
+}
+
+function reserveDriverForRide(driver, ride) {
+  if (!driver || !ride) return;
+  driver.reservedRideId = ride.id;
+  ride.reservedUntil = new Date(Date.now() + OFFER_RESERVATION_MS).toISOString();
+}
+
+function releaseDriverReservation(driver, rideId) {
+  if (driver && driver.reservedRideId === rideId) driver.reservedRideId = null;
+}
+
+// Pick a driver for a new offer without ever stealing one who already holds an
+// open offer (the plain driver fallback used to double-dispatch the same driver).
+function pickDriver(nearby) {
+  return (
+    nearby[0] ||
+    drivers.find(d => d.status === 'AVAILABLE' && d.kycStatus === 'VERIFIED' && !activeReservation(d)) ||
+    null
+  );
+}
+
 export function findNearbyDrivers(pickupCoords, vehicleType = 'standard', radiusKm = 8) {
   return drivers.filter(driver => {
     if (driver.status !== 'AVAILABLE' || driver.kycStatus !== 'VERIFIED') return false;
+    // Already holding an open offer for another ride.
+    if (activeReservation(driver)) return false;
     if (vehicleType && driver.type !== vehicleType && vehicleType !== 'standard') return false;
     
     const dist = calculateDistance(
@@ -50,17 +119,18 @@ export function bookRide(rideData) {
         
         // Find driver
         const nearby = findNearbyDrivers(rideData.pickupCoords, rideData.vehicleType);
-        const assignedDriver = nearby[0] || drivers[0];
+        const assignedDriver = pickDriver(nearby);
         
         const ride1 = createRideRecord(waitingPartner, splitResult.passenger1.carpoolFare, assignedDriver, rideData.passengerName || 'Matched Commuter');
         const ride2 = createRideRecord(rideData, splitResult.passenger2.carpoolFare, assignedDriver, waitingPartner.passengerName || 'Matched Commuter');
         
         rides.unshift(ride1, ride2);
-        
-        if (assignedDriver) {
-          assignedDriver.status = 'BUSY';
-        }
-        
+
+        // Driver stays AVAILABLE but is reserved for the matched carpool so no
+        // other booking can be dispatched to them while the offer is open.
+        reserveDriverForRide(assignedDriver, ride1);
+        ride2.reservedUntil = ride1.reservedUntil;
+
         return { 
           status: 'CARPOOL_MATCHED',
           rides: [ride1, ride2], 
@@ -76,15 +146,16 @@ export function bookRide(rideData) {
   } else {
     // Solo ride
     const nearby = findNearbyDrivers(rideData.pickupCoords, rideData.vehicleType);
-    const assignedDriver = nearby[0] || drivers[0];
+    const assignedDriver = pickDriver(nearby);
     
     const newRide = createRideRecord(rideData, rideData.fare, assignedDriver, null);
     
     rides.unshift(newRide);
-    if (assignedDriver) {
-      assignedDriver.status = 'BUSY';
-    }
-    
+
+    // Driver stays AVAILABLE until the offer is accepted (status ARRIVING/IN_PROGRESS),
+    // but the ride reserves them so they cannot be double-dispatched.
+    reserveDriverForRide(assignedDriver, newRide);
+
     return { status: 'MATCHED', ride: newRide, assignedDriver };
   }
 }
@@ -114,20 +185,50 @@ function createRideRecord(rideData, fare, assignedDriver, carpoolPartner) {
   };
 }
 
-export function updateRideStatus(rideId, status) {
+export function updateRideStatus(rideId, status, driverId = null) {
   const ride = rides.find(r => r.id === rideId);
   if (ride) {
     ride.status = status;
-    if (status === 'COMPLETED' || status === 'CANCELLED') {
-      const driver = drivers.find(d => d.id === ride.driverId);
-      if (driver) {
+    // Claim the ride for the driver who accepted it so it stays on their map
+    if (driverId) ride.driverId = driverId;
+
+    const driver = drivers.find(d => d.id === ride.driverId);
+    if (driver) {
+      // Accepting (arriving/in progress) is what takes a driver off the market.
+      if (status === 'ARRIVING' || status === 'IN_PROGRESS') {
+        driver.status = 'BUSY';
+        releaseDriverReservation(driver, ride.id);
+      }
+      if (status === 'COMPLETED' || status === 'CANCELLED') {
         driver.status = 'AVAILABLE';
+        releaseDriverReservation(driver, ride.id);
         if (status === 'COMPLETED') {
           driver.walletBalance += Math.round(ride.fare * 0.85);
           driver.tripsCompleted += 1;
         }
       }
     }
+  }
+  return ride;
+}
+
+// Declining or letting an offer expire releases the ride and the driver,
+// instead of leaving a MATCHED ghost trip pinned to the driver.
+export function declineRide(rideId, driverId = null) {
+  const ride = rides.find(r => r.id === rideId);
+  if (!ride) throw new Error('Ride not found');
+  if (!['MATCHED', 'ARRIVING'].includes(ride.status)) {
+    throw new Error(`Cannot decline a ${ride.status} ride`);
+  }
+  if (driverId && ride.driverId && ride.driverId !== driverId) {
+    throw new Error('Ride is assigned to another driver');
+  }
+
+  ride.status = 'CANCELLED';
+  const driver = drivers.find(d => d.id === ride.driverId);
+  if (driver) {
+    driver.status = 'AVAILABLE';
+    releaseDriverReservation(driver, ride.id);
   }
   return ride;
 }

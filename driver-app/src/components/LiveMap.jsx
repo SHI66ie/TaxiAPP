@@ -14,16 +14,30 @@ const TRAFFIC_LABEL = {
   SEVERE: 'Severe traffic'
 };
 
-async function fetchFastestRoute(pickup, dropoff) {
+async function fetchFastestRoute(pickup, dropoff, rideId, signal) {
   const res = await fetch(`${API_BASE}/api/routes/fastest`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pickup, dropoff, alternatives: 3 })
+    body: JSON.stringify({ pickup, dropoff, alternatives: 3, rideId }),
+    signal
   });
   if (!res.ok) throw new Error(`Routing API HTTP ${res.status}`);
   const json = await res.json();
   if (!json.success || !json.data) throw new Error(json.error || 'No route returned');
   return json.data;
+}
+
+// Instant route for a ride that was already routed at dispatch time.
+async function fetchRideRoute(rideId, signal) {
+  try {
+    const res = await fetch(`${API_BASE}/api/routes/rides/${rideId}`, { signal });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json.success ? json.data : null;
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    return null;
+  }
 }
 
 function straightLineRoute(pickup, dropoff) {
@@ -154,13 +168,21 @@ const FitRouteBounds = ({ coordinates }) => {
   return null;
 };
 
-const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
+const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null, rideStatus = null, rideId = null }) => {
   const [route, setRoute] = useState(null);
   const [routeStatus, setRouteStatus] = useState('idle');
   const [flyTarget, setFlyTarget] = useState(null);
   const routeCoords = route?.primary?.coordinates?.length ? route.primary.coordinates : null;
   const [isLocating, setIsLocating] = useState(false);
   const center = driverLocation ? [driverLocation.lat, driverLocation.lng] : [9.0765, 7.3986];
+
+  // Guidance is phase-aware: drive to the passenger first, then run the trip.
+  const toPickup = rideStatus === 'MATCHED' || rideStatus === 'ARRIVING';
+  const hasRide = Boolean(rideLocations?.pickup && rideLocations?.dropoff);
+  const origin = hasRide && toPickup && driverLocation
+    ? { lat: driverLocation.lat, lng: driverLocation.lng }
+    : rideLocations?.pickup;
+  const destination = hasRide ? (toPickup ? rideLocations.pickup : rideLocations.dropoff) : null;
 
   const handleGetCurrentLocation = () => {
     if (!navigator.geolocation) {
@@ -184,33 +206,46 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
     );
   };
 
-  // Fetch the fastest traffic-aware road route when a ride is active
+  // Fetch the fastest traffic-aware road route for the current leg.
+  // Depend on the coordinates (not object identity) so a parent re-render
+  // does not wipe or refetch the displayed route, and abort stale requests.
+  const legKey = hasRide
+    ? `${rideId || ''}:${toPickup ? 'pickup' : 'trip'}:${origin?.lat},${origin?.lng}->${destination?.lat},${destination?.lng}`
+    : '';
+
   useEffect(() => {
-    if (!rideLocations?.pickup || !rideLocations?.dropoff) {
+    if (!hasRide || !origin || !destination) {
       setRoute(null);
       setRouteStatus('idle');
       return undefined;
     }
 
+    const controller = new AbortController();
     let cancelled = false;
+    setRoute(null);
     setRouteStatus('loading');
-    fetchFastestRoute(rideLocations.pickup, rideLocations.dropoff)
+
+    (async () => {
+      const cached = rideId && !toPickup ? await fetchRideRoute(rideId, controller.signal) : null;
+      return cached || fetchFastestRoute(origin, destination, rideId && !toPickup ? rideId : null, controller.signal);
+    })()
       .then((data) => {
         if (cancelled) return;
         setRoute(data);
         setRouteStatus('ready');
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || err.name === 'AbortError') return;
         console.warn('Fastest route unavailable, using straight-line estimate:', err.message);
-        setRoute(straightLineRoute(rideLocations.pickup, rideLocations.dropoff));
+        setRoute(straightLineRoute(origin, destination));
         setRouteStatus('fallback');
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [rideLocations]);
+  }, [legKey]);
 
   return (
     <div style={{ height: '320px', width: '100%', borderRadius: '16px', overflow: 'hidden', position: 'relative', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
@@ -373,7 +408,7 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
           color: '#FFD428',
           whiteSpace: 'nowrap'
         }}>
-          🧭 Finding fastest route…
+          🧭 Finding fastest route{toPickup ? ' to pickup' : ''}…
         </div>
       )}
 
@@ -398,6 +433,8 @@ const LiveMap = ({ driverLocation, surgeZones = [], rideLocations = null }) => {
           boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
           whiteSpace: 'nowrap'
         }}>
+          <span style={{ color: '#94A3B8' }}>{toPickup ? '➜ Pickup' : '➜ Dropoff'}</span>
+          <span style={{ width: '1px', height: '12px', background: 'rgba(255,255,255,0.2)' }} />
           <span>🛣️ <span style={{ color: '#FFD428' }}>{route.primary.distanceKm} km</span></span>
           {route.primary.durationMin != null && (
             <>

@@ -30,13 +30,26 @@ export function calculateDistance(lat1, lon1, lat2, lon2) {
 /**
  * Calculates single-rider fare with Bolt categories & Uber surge pricing
  */
-export function calculateFare({ pickupCoords, dropoffCoords, vehicleType = 'standard', isAirport = false, customSurge = null }) {
-  const distKm = calculateDistance(
-    pickupCoords.lat,
-    pickupCoords.lng,
-    dropoffCoords.lat,
-    dropoffCoords.lng
-  ) || 3.5;
+export function calculateFare({
+  pickupCoords,
+  dropoffCoords,
+  vehicleType = 'standard',
+  isAirport = false,
+  customSurge = null,
+  // Real road distance/duration from the routing engine when available;
+  // straight-line haversine is only the fallback.
+  routeDistanceKm = null,
+  routeDurationMin = null
+}) {
+  const routedKm = Number(routeDistanceKm);
+  const hasRoutedDistance = Number.isFinite(routedKm) && routedKm > 0;
+  const distKm = (hasRoutedDistance
+    ? routedKm
+    : calculateDistance(pickupCoords.lat, pickupCoords.lng, dropoffCoords.lat, dropoffCoords.lng)) || 3.5;
+  const routedMin = Number(routeDurationMin);
+  const durationMin = Number.isFinite(routedMin) && routedMin > 0
+    ? Math.round(routedMin)
+    : Math.round((distKm / 28) * 60);
 
   const fleetKey = (vehicleType || 'standard').toUpperCase();
   const fleetCategory = BOLT_FLEET_CATEGORIES[fleetKey] || BOLT_FLEET_CATEGORIES.STANDARD;
@@ -58,6 +71,8 @@ export function calculateFare({ pickupCoords, dropoffCoords, vehicleType = 'stan
 
   return {
     distanceKm: distKm,
+    distanceSource: hasRoutedDistance ? 'routed' : 'haversine',
+    durationMin,
     baseFare,
     perKmRate: perKm,
     fleetCategory: fleetCategory.name,

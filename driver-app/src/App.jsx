@@ -13,7 +13,9 @@ import Wallet from './pages/Wallet';
 import Profile from './pages/Profile';
 
 // Initialize Socket.io connection to backend
-const SOCKET_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:5000';
+// Falls back to the current origin so the Vite proxy (and deployed preview)
+// can reach the backend instead of the visitor's own localhost.
+const SOCKET_URL = import.meta.env.VITE_BACKEND_URL || undefined;
 export const socket = io(SOCKET_URL);
 
 function App() {

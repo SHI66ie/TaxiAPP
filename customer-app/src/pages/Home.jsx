@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ChevronDown, ChevronUp, User, LogIn, Shield, MapPin } from 'lucide-react';
 import LiveMap from '../components/LiveMap';
 import BookingPanel from '../components/BookingPanel';
@@ -7,6 +7,7 @@ import BiddingInterface from '../components/BiddingInterface';
 import ActiveRide from '../components/ActiveRide';
 import AuthModal from '../components/AuthModal';
 import { useAuth } from '../context/AuthContext';
+import { socket } from '../App';
 
 const Home = () => {
   const { user } = useAuth();
@@ -23,6 +24,22 @@ const Home = () => {
   });
   const [activeRide, setActiveRide] = useState(null);
   const [bookingLoading, setBookingLoading] = useState(false);
+  const [noDriverNotice, setNoDriverNotice] = useState(false);
+
+  // If no driver accepts within the offer window the server cancels the ride.
+  // Tell the rider instead of leaving them waiting on a driver who never accepted.
+  useEffect(() => {
+    const handleRideUpdate = (updated) => {
+      if (!activeRide || updated?.id !== activeRide.id) return;
+      if (updated.status === 'CANCELLED' && updated.cancelledReason === 'OFFER_EXPIRED') {
+        setActiveRide(null);
+        setBookingState(tripSearch ? 'selecting_fleet' : 'idle');
+        setNoDriverNotice(true);
+      }
+    };
+    socket.on('ride_status_updated', handleRideUpdate);
+    return () => socket.off('ride_status_updated', handleRideUpdate);
+  }, [activeRide, tripSearch]);
 
   const handleSearch = (searchData) => {
     setTripSearch(searchData);
@@ -58,6 +75,7 @@ const Home = () => {
         const booked = json.data.ride || (json.data.rides ? json.data.rides[0] : json.data);
         setActiveRide(booked);
         setBookingState('tracking');
+        setNoDriverNotice(false);
       }
     } catch (err) {
       console.error('Booking failed:', err);
@@ -306,6 +324,45 @@ const Home = () => {
           onCancel={handleReset}
           onCompleted={handleReset}
         />
+      )}
+
+      {/* Offer expired with no acceptance */}
+      {noDriverNotice && (
+        <div style={{
+          position: 'absolute',
+          top: '68px',
+          left: '16px',
+          right: '16px',
+          zIndex: 120,
+          display: 'flex',
+          alignItems: 'center',
+          gap: '12px',
+          background: 'rgba(127, 29, 29, 0.95)',
+          backdropFilter: 'blur(12px)',
+          border: '1px solid rgba(248, 113, 113, 0.5)',
+          borderRadius: '14px',
+          padding: '12px 14px',
+          boxShadow: '0 8px 24px rgba(0,0,0,0.5)'
+        }}>
+          <span style={{ flex: 1, color: '#FEE2E2', fontSize: '13px', lineHeight: 1.4 }}>
+            No driver accepted your ride in time, so the offer was cancelled. Please book again.
+          </span>
+          <button
+            onClick={() => setNoDriverNotice(false)}
+            style={{
+              background: 'rgba(255,255,255,0.12)',
+              color: '#FEE2E2',
+              border: 'none',
+              borderRadius: '8px',
+              padding: '6px 10px',
+              fontSize: '12px',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
       )}
 
       {/* Auth Modal (Sign Up & Log In) */}
